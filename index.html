@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>互动星光圣诞树</title>
+    
+    <!-- 引入 MediaPipe 手势识别库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            background-color: #050510; /* 深邃夜空背景 */
+            background-image: radial-gradient(circle at 50% 50%, #1a1a2e 0%, #050510 100%);
+            overflow: hidden;
+            font-family: 'Arial', sans-serif;
+            color: white;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        /* 摄像头预览窗口（画中画） */
+        #videoElement {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            width: 160px;
+            height: 120px;
+            border: 2px solid rgba(255, 255, 255, 0.2);
+            border-radius: 10px;
+            transform: scaleX(-1); /* 镜像翻转 */
+            z-index: 10;
+            box-shadow: 0 0 10px rgba(0,0,0,0.5);
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 24px;
+            text-align: center;
+            text-shadow: 0 0 10px rgba(255,255,255,0.5);
+            pointer-events: none;
+        }
+
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            font-size: 14px;
+            color: rgba(255,255,255,0.6);
+            line-height: 1.6;
+        }
+    </style>
+</head>
+<body>
+
+    <video id="videoElement"></video>
+    <canvas id="canvas"></canvas>
+    
+    <div id="loading">
+        正在点亮星光...<br>
+        <small>请允许摄像头权限以进行互动</small>
+    </div>
+
+    <div id="instructions">
+        👋 <b>左右挥手</b>：旋转并点亮树<br>
+        🖐 <b>五指张开</b>：爆炸并显示爱意<br>
+        ✊ <b>握拳</b>：时光倒流，复原
+    </div>
+
+    <script>
+        // --- 配置参数 ---
+        const CONFIG = {
+            particleCount: 1000,   // 星光数量
+            treeHeight: 450,       // 树高
+            treeRadius: 220,       // 底部半径
+            fov: 600,              // 视野深度
+            // 五颜六色的星光颜色
+            colors: ['#FFD700', '#FF4500', '#87CEEB', '#FFFFFF', '#32CD32', '#FF69B4', '#00FFFF']
+        };
+
+        // --- 全局状态 ---
+        let state = "TREE"; // 当前状态: TREE (树), EXPLODE (爆炸), RESTORE (复原)
+        let rotationY = 0;
+        let rotationSpeed = 0.005; // 初始缓慢旋转
+        let handPresent = false;
+        let prevWristX = 0;
+        let brightnessFactor = 1.0; // 亮度因子
+
+        // 画布尺寸
+        let width = window.innerWidth;
+        let height = window.innerHeight;
+
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        
+        function resize() {
+            width = window.innerWidth;
+            height = window.innerHeight;
+            canvas.width = width;
+            canvas.height = height;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // --- 粒子系统 ---
+        class Particle {
+            constructor(index) {
+                this.index = index;
+                this.resetToTree(); // 初始化位置
+                
+                // 物理属性
+                this.x = this.tx;
+                this.y = this.ty;
+                this.z = this.tz;
+                
+                this.vel = { x: 0, y: 0, z: 0 };
+                this.exploding = false;
+                
+                // 外观
+                this.color = CONFIG.colors[Math.floor(Math.random() * CONFIG.colors.length)];
+                this.baseSize = Math.random() * 2.5 + 0.5;
+            }
+
+            // 计算在圆锥体（圣诞树）上的目标位置
+            resetToTree() {
+                const t = this.index / CONFIG.particleCount;
+                const angle = this.index * 2.4; // 黄金角分布，防止排列太整齐
+                
+                // 越高半径越小
+                const r = (1 - t) * CONFIG.treeRadius; 
+                // Y轴位置 (从下到上)
+                const y = t * CONFIG.treeHeight - (CONFIG.treeHeight / 2) + 60; 
+
+                this.tx = r * Math.cos(angle);
+                this.ty = y;
+                this.tz = r * Math.sin(angle);
+            }
+
+            update() {
+                // 1. 计算旋转后的目标点 (Target Rotated)
+                const cosR = Math.cos(rotationY);
+                const sinR = Math.sin(rotationY);
+
+                const rx = this.tx * cosR - this.tz * sinR;
+                const rz = this.tx * sinR + this.tz * cosR;
+
+                // 2. 状态机逻辑
+                if (state === "TREE") {
+                    // 平滑插值回到旋转后的树形
+                    const lerp = 0.1;
+                    this.x += (rx - this.x) * lerp;
+                    this.y += (this.ty - this.y) * lerp;
+                    this.z += (rz - this.z) * lerp;
+
+                    // 呼吸灯效果 (基于时间的缩放)
+                    const time = Date.now() * 0.002;
+                    const breath = Math.sin(time + this.index * 0.01) * 0.05 + 1.0;
+                    
+                    // 应用到渲染坐标
+                    this.renderX = this.x * breath;
+                    this.renderY = this.y;
+                    this.renderZ = this.z * breath;
+                    this.exploding = false;
+
+                } else if (state === "EXPLODE") {
+                    // 如果还没开始爆炸，赋予随机初速度
+                    if (!this.exploding) {
+                        const speed = 15;
+                        this.vel.x = (Math.random() - 0.5) * speed;
+                        this.vel.y = (Math.random() - 0.5) * speed;
+                        this.vel.z = (Math.random() - 0.5) * speed;
+                        this.exploding = true;
+                    }
+                    // 粒子飞散
+                    this.x += this.vel.x;
+                    this.y += this.vel.y;
+                    this.z += this.vel.z;
+                    
+                    this.renderX = this.x;
+                    this.renderY = this.y;
+                    this.renderZ = this.z;
+
+                } else if (state === "RESTORE") {
+                    this.exploding = false;
+                    // 强力聚拢效果 (Lerp速度加快)
+                    const lerp = 0.08;
+                    this.x += (rx - this.x) * lerp;
+                    this.y += (this.ty - this.y) * lerp;
+                    this.z += (rz - this.z) * lerp;
+                    
+                    this.renderX = this.x;
+                    this.renderY = this.y;
+                    this.renderZ = this.z;
+                }
+            }
+
+            draw() {
+                // 3D透视投影
+                const scale = CONFIG.fov / (CONFIG.fov + this.renderZ + 400); // +400 把树推远一点
+                const screenX = width / 2 + this.renderX * scale;
+                const screenY = height / 2 + this.renderY * scale;
+                const size = this.baseSize * scale;
+
+                // 只有在屏幕前才绘制
+                if (size > 0 && this.renderZ > -CONFIG.fov) {
+                    ctx.beginPath();
+                    ctx.fillStyle = this.color;
+                    
+                    // 亮度控制逻辑：
+                    // 基础透明度 0.4 + 旋转速度加成
+                    // 速度越快(abs(rotationSpeed)大)，越接近1.0
+                    let alpha = 0.4 + (Math.abs(rotationSpeed) * 15);
+                    if (state === "EXPLODE") alpha = 1.0; // 爆炸时最亮
+                    if (alpha > 1) alpha = 1;
+
+                    ctx.globalAlpha = alpha;
+                    ctx.arc(screenX, screenY, size, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.globalAlpha = 1.0; // 重置
+                }
+                return this.renderZ; // 返回深度用于排序
+            }
+        }
+
+        // 初始化所有粒子
+        const particles = [];
+        for (let i = 0; i < CONFIG.particleCount; i++) {
+            particles.push(new Particle(i));
+        }
+
+        // --- 主渲染循环 ---
+        function animate() {
+            // 清空画布
+            ctx.clearRect(0, 0, width, height);
+
+            // 更新旋转物理
+            rotationY += rotationSpeed;
+
+            // 摩擦力：如果没有手在挥动，旋转慢慢停下来，但保留一点点自转
+            if (state === "TREE") {
+                if (Math.abs(rotationSpeed) > 0.003) {
+                    rotationSpeed *= 0.96; // 阻尼
+                } else {
+                    rotationSpeed = 0.003; // 保持微弱自转
+                }
+            }
+
+            // 更新并绘制所有粒子
+            particles.forEach(p => p.update());
+            // 深度排序 (Z-sort)，保证远近遮挡关系正确
+            particles.sort((a, b) => b.renderZ - a.renderZ);
+            particles.forEach(p => p.draw());
+
+            // 爆炸时的文字特效
+            if (state === "EXPLODE") {
+                ctx.save();
+                ctx.font = "bold 80px Arial";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                
+                // 发光文字效果
+                ctx.shadowColor = "#FF69B4";
+                ctx.shadowBlur = 30;
+                ctx.fillStyle = "#FFF0F5";
+                
+                ctx.fillText("I LOVE YOU", width / 2, height / 2);
+                ctx.restore();
+            }
+
+            requestAnimationFrame(animate);
+        }
+        animate();
+
+        // --- 手势识别逻辑 ---
+        
+        // 辅助函数：数手指
+        function countFingers(landmarks) {
+            const tips = [4, 8, 12, 16, 20]; // 拇指、食指...小指尖
+            let count = 0;
+
+            // 拇指判断 (简单判断X轴，假设右手/镜像)
+            if (landmarks[4].x < landmarks[3].x) count++;
+
+            // 其他四指 (指尖高于指关节 y轴向下为正)
+            for (let i = 1; i < 5; i++) {
+                if (landmarks[tips[i]].y < landmarks[tips[i]-2].y) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handPresent = true;
+                const landmarks = results.multiHandLandmarks[0];
+                const fingers = countFingers(landmarks);
+                const wristX = landmarks[0].x;
+
+                // --- 核心交互逻辑 ---
+
+                // 1. 握拳 (0指) -> 复原
+                if (fingers === 0) {
+                    state = "RESTORE";
+                } 
+                // 2. 张开手 (5指) -> 爆炸
+                else if (fingers === 5) {
+                    state = "EXPLODE";
+                } 
+                // 3. 其他情况 (如扇动) -> 旋转树
+                else {
+                    if (state !== "EXPLODE") { // 如果正在爆炸，必须握拳才能打断
+                        state = "TREE";
+                        
+                        // 计算手腕移动速度
+                        if (prevWristX !== 0) {
+                            // 乘以系数放大效果，取反是因为镜像
+                            const delta = (wristX - prevWristX) * -8; 
+                            
+                            // 只有明显的移动才触发加速
+                            if (Math.abs(delta) > 0.01) {
+                                rotationSpeed = delta;
+                            }
+                        }
+                    }
+                }
+                prevWristX = wristX;
+
+            } else {
+                handPresent = false;
+                prevWristX = 0;
+            }
+        }
+
+        // --- 初始化摄像头与 MediaPipe ---
+        const videoElement = document.getElementById('videoElement');
+        
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        camera.start();
+
+    </script>
+</body>
+</html>
